@@ -1,0 +1,78 @@
+name: Jamrath zu Hetzner deployen
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jamrath-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Website prüfen
+        run: |
+          test -s dist/index.html
+          node --check dist/app.js
+          test -s dist/media/dachdecker.webp
+      - name: SFTP installieren
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+      - name: Website hochladen
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_USER: ${{ secrets.HETZNER_USER }}
+          HETZNER_PORT: ${{ secrets.HETZNER_PORT }}
+          TARGET: ${{ secrets.HETZNER_TARGET || secrets.HETZNER_PATH || secrets.HETZNER_REMOTE_DIR || secrets.HETZNER_TARGET_DIR }}
+          SSHPASS: ${{ secrets.HETZNER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, subprocess, tempfile, re, hashlib
+          from pathlib import Path
+          required=['HETZNER_HOST','HETZNER_USER','SSHPASS']
+          missing=[key for key in required if not os.environ.get(key,'').strip()]
+          if missing:
+              raise SystemExit('Fehlende GitHub-Secrets: '+', '.join('HETZNER_PASSWORD' if k=='SSHPASS' else k for k in missing))
+          def quote(value):
+              if '\n' in value or '\r' in value:
+                  raise ValueError('Invalid SFTP path')
+              return '"'+value.replace('\\','\\\\').replace('"','\\"')+'"'
+          def sftp(commands):
+              with tempfile.NamedTemporaryFile(mode='w',suffix='.sftp') as f:
+                  f.write('\n'.join(commands+['bye'])+'\n'); f.flush()
+                  return subprocess.run(['sshpass','-e','sftp','-oBatchMode=no','-oStrictHostKeyChecking=accept-new','-oConnectTimeout=20','-P',os.environ.get('HETZNER_PORT') or '22','-b',f.name,os.environ['HETZNER_USER']+'@'+os.environ['HETZNER_HOST']],capture_output=True,text=True)
+          target=os.environ.get('TARGET','').strip() or '.'
+          result=sftp(['cd '+quote(target),'ls -1'])
+          if result.returncode:
+              raise SystemExit('SFTP-Ziel nicht erreichbar.')
+          entries=set(result.stdout.splitlines())
+          if 'index.html' in entries:
+              with tempfile.TemporaryDirectory() as tmp:
+                  old=Path(tmp)/'old.html'
+                  probe=sftp(['cd '+quote(target),'get index.html '+quote(str(old))])
+                  if probe.returncode or b'jamrath' not in old.read_bytes().lower():
+                      raise SystemExit('Andere Startseite im Zielverzeichnis. Upload gestoppt.')
+          if 'wp-admin' in entries or 'index.php' in entries:
+              raise SystemExit('Bestehende PHP-Website im Zielverzeichnis. Upload gestoppt.')
+          root=Path('dist')
+          commands=['cd '+quote(target)]
+          commands += ['-mkdir '+quote(str(p.relative_to(root))) for p in sorted(root.rglob('*')) if p.is_dir()]
+          files=sorted(p for p in root.rglob('*') if p.is_file())
+          files.sort(key=lambda p:(p.suffix=='.html',str(p)))
+          commands += ['put '+quote(str(p))+' '+quote(str(p.relative_to(root))) for p in files]
+          with tempfile.TemporaryDirectory() as tmp:
+              for p in files:
+                  commands.append('get '+quote(str(p.relative_to(root)))+' '+quote(str(Path(tmp)/p.relative_to(root).as_posix().replace('/','__'))))
+              result=sftp(commands)
+              if result.returncode:
+                  raise SystemExit('SFTP-Upload oder Rücklesen fehlgeschlagen.')
+              for p in files:
+                  copy=Path(tmp)/p.relative_to(root).as_posix().replace('/','__')
+                  if hashlib.sha256(copy.read_bytes()).digest()!=hashlib.sha256(p.read_bytes()).digest():
+                      raise SystemExit('Datei weicht ab: '+str(p))
+          print(str(len(files))+' Dateien zu Hetzner übertragen und per SHA-256 verifiziert.')
+          PY
